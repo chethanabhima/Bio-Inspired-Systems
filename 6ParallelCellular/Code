@@ -1,0 +1,156 @@
+import random
+import math
+from multiprocessing import Pool, cpu_count
+
+def generate_sample_matrix(size=80):
+    """Generates a 2D list simulating tissue density (0.0 to 1.0)."""
+    center = size // 2
+    tumor_x, tumor_y = int(size * 0.6), int(size * 0.4)
+    matrix = []
+
+    for y in range(size):
+        row = []
+        for x in range(size):
+            # Normal tissue region
+            if (x - center)**2 + (y - center)**2 <= (size * 0.4)**2:
+                val = 0.35
+            else:
+                val = 0.0
+            
+            # Simulated high-density tumor cluster
+            if (x - tumor_x)**2 + (y - tumor_y)**2 <= (size * 0.08)**2:
+                val = 0.88
+                
+            # Add random sensor noise
+            val = max(0.0, min(1.0, val + random.gauss(0, 0.05)))
+            row.append(val)
+        matrix.append(row)
+    return matrix
+
+def _update_row_chunk(args):
+    """Worker function executed in parallel across CPU cores to update a chunk of rows."""
+    start_row, end_row, states, data_grid, seed_threshold, similarity_thresh = args
+    rows = len(states)
+    cols = len(states)
+    updated_chunk = []
+
+    for r in range(start_row, end_row):
+        new_row = []
+        for c in range(cols):
+            # Intensity gate check
+            if data_grid[r][c] <= (seed_threshold - similarity_thresh):
+                new_row.append(0.0)
+                continue
+
+            center_state = states[r][c]
+            if center_state >= 0.8:
+                new_row.append(1.0)
+                continue
+
+            # Count active neighbors in 3x3 Moore neighborhood
+            active_neighbors = 0
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    if dr == 0 and dc == 0:
+                        continue
+                    nr, nc = r + dr, c + dc
+                    if 0 <= nr < rows and 0 <= nc < cols:
+                        if states[nr][nc] > 0.5:
+                            active_neighbors += 1
+
+            # Cellular transition rule
+            if active_neighbors >= 3:
+                new_state = min(1.0, center_state + 0.35)
+            elif active_neighbors <= 1:
+                new_state = max(0.0, center_state - 0.25)
+            else:
+                new_state = center_state
+
+            new_row.append(new_state)
+        updated_chunk.append(new_row)
+
+    return start_row, updated_chunk
+
+def parallel_cellular_tumor_detection(data_grid, iterations=12, similarity_thresh=0.20):
+    """
+    Runs a Parallel Cellular Automaton using Python's multiprocessing Pool.
+    """
+    rows = len(data_grid)
+    cols = len(data_grid)
+
+    # 1. Find top 4% intensity threshold (96th percentile)
+    flat_values = sorted(val for row in data_grid for val in row)
+    seed_threshold = flat_values[int(len(flat_values) * 0.96)]
+
+    # 2. Initialize cell states
+    states = [
+        [1.0 if data_grid[r][c] >= seed_threshold else 0.0 for c in range(cols)]
+        for r in range(rows)
+    ]
+
+    # 3. Split grid into chunks for parallel CPU workers
+    num_workers = min(cpu_count(), rows)
+    chunk_size = math.ceil(rows / num_workers)
+
+    with Pool(processes=num_workers) as pool:
+        for _ in range(iterations):
+            tasks = []
+            for i in range(0, rows, chunk_size):
+                tasks.append((
+                    i, 
+                    min(i + chunk_size, rows), 
+                    states, 
+                    data_grid, 
+                    seed_threshold, 
+                    similarity_thresh
+                ))
+
+            # Evolve chunks in parallel
+            results = pool.map(_update_row_chunk, tasks)
+
+            # Reassemble updated grid
+            next_states = [None] * rows
+            for start_row, chunk in results:
+                for offset, row_data in enumerate(chunk):
+                    next_states[start_row + offset] = row_data
+            states = next_states
+
+    # 4. Extract binary mask and numerical statistics
+    binary_mask = [[1 if states[r][c] > 0.5 else 0 for c in range(cols)] for r in range(rows)]
+    tumor_coords = [(r, c) for r in range(rows) for c in range(cols) if binary_mask[r][c] == 1]
+
+    total_cells = rows * cols
+    tumor_cells = len(tumor_coords)
+
+    if tumor_cells > 0:
+        avg_y = round(sum(r for r, _ in tumor_coords) / tumor_cells, 2)
+        avg_x = round(sum(c for _, c in tumor_coords) / tumor_cells, 2)
+        min_y = min(r for r, _ in tumor_coords)
+        max_y = max(r for r, _ in tumor_coords)
+        min_x = min(c for _, c in tumor_coords)
+        max_x = max(c for _, c in tumor_coords)
+        centroid = (avg_y, avg_x)
+        bbox = ((min_y, min_x), (max_y, max_x))
+    else:
+        centroid = None
+        bbox = None
+
+    stats = {
+        "cpu_cores_used": num_workers,
+        "tumor_detected": tumor_cells > 0,
+        "tumor_cell_count": tumor_cells,
+        "area_percentage": round((tumor_cells / total_cells) * 100, 3),
+        "centroid_yx": centroid,
+        "bounding_box_min_max": bbox
+    }
+
+    return binary_mask, stats
+
+if __name__ == "__main__":
+    # Required on Windows for multiprocessing to work cleanly
+    scan_matrix = generate_sample_matrix(size=80)
+    mask, results = parallel_cellular_tumor_detection(scan_matrix)
+
+    print("--- Parallel Cellular Tumor Detection Report ---")
+    for key, value in results.items():
+        print(f"{key}: {value}")
